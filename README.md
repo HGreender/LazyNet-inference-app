@@ -36,13 +36,17 @@
 ```
 LazyNet-inference-app/
 ├── README.md
-├── config.json                # сохранённая конфигурация (создаётся/обновляется приложением)
-├── custom_libs/                # wheel fast_ml_tools для установки без GitHub
+├── install.py                   # скрипт установки для новых пользователей (кроссплатформенный)
+├── install.sh                   # обёртка install.py для Linux/macOS
+├── install_windows.bat          # обёртка install.py для Windows
+├── run_linux.sh                 # быстрый запуск в Linux
+├── run_windows.bat              # быстрый запуск в Windows
+├── config.json                  # сохранённая конфигурация (создаётся/обновляется приложением)
+├── custom_libs/                 # wheel fast_ml_tools для установки без GitHub
 ├── data/                        # входные/выходные данные (по желанию)
 └── lazy_net_inference_app/
     ├── main.py                  # точка входа
     ├── requirements.txt
-    ├── run_linux.sh             # быстрый запуск в Linux
     ├── core/
     │   ├── config.py            # константы: модели, аугментации, дефолты
     │   ├── inference_worker.py  # QThread: инференс (LazyNet) + сохранение результатов
@@ -64,6 +68,32 @@ LazyNet-inference-app/
 - Linux: glibc 2.28+ (требование PyQt6)
 
 ## Установка
+
+### Быстрая установка (рекомендуется)
+
+После клонирования репозитория запустите скрипт установки:
+
+```bash
+# Linux/macOS
+./install.sh
+
+# Windows
+install_windows.bat
+```
+
+Кроссплатформенный `install.py` (обёртки просто вызывают его) сам:
+
+- проверит Python (нужно 3.10+);
+- создаст `venv/`;
+- установит PyTorch под ваше железо: GPU-сборка (cu128), если найден рабочий
+  `nvidia-smi`, иначе CPU-сборка (переопределяется флагами `--cuda` / `--cpu`);
+- поставит `fast_ml_tools` из локального wheel в `custom_libs/` (GitHub не нужен);
+- установит остальные зависимости из `requirements.txt`;
+- проверит установку импортом библиотеки и API тайлинга.
+
+Полезные флаги: `--cpu`, `--cuda`, `--dry-run` (показать команды, ничего не выполняя).
+
+После установки — см. раздел «Запуск». Ручная установка — шаги ниже.
 
 ### 1. Клонируйте репозиторий
 
@@ -124,26 +154,38 @@ pip install -r lazy_net_inference_app/requirements.txt
 | Пакет | Назначение |
 |---|---|
 | `PyQt6>=6.4.0` | GUI |
-| `torch>=2.0.0` | инференс (устанавливается отдельно, см. шаг 4) |
+| `torch>=2.5.0` | инференс (install.py ставит GPU/CPU-сборку под вашу систему, см. шаг 4) |
+| `torchvision>=0.20.0` | модели/трансформации |
 | `numpy>=1.24.0` | обработка массивов |
 | `opencv-python>=4.8.0` | чтение/сохранение изображений, оверлеи |
-| `fast-ml-tools>=0.1.0` | кастомная библиотека (устанавливается из GitHub, см. шаг 3) |
+| `fast-ml-tools>=0.1.0` | кастомная библиотека (ставится из локального wheel в `custom_libs/`, см. шаг 3) |
 | `albumentations>=1.3.0` | аугментации |
 | `tqdm>=4.65.0` | прогресс |
 | `loguru>=0.7.0` | логирование |
+| `matplotlib>=3.9.0` | зависимость fast_ml_tools (визуализация) |
+| `segmentation-models-pytorch>=0.4.0` | зависимость fast_ml_tools (архитектуры моделей) |
+| `torchmetrics>=1.9.0` | зависимость fast_ml_tools (метрики) |
+| `optuna>=3.6.0` | зависимость fast_ml_tools (`LazyNetOptuna`) |
 
 ## Запуск
 
+Через готовый скрипт (из корня проекта):
+
 ```bash
-cd lazy_net_inference_app
-python main.py
+./run_linux.sh        # Linux/macOS
 ```
 
-Или через готовый скрипт (Linux):
+```bat
+run_windows.bat       # Windows
+```
+
+Или вручную:
 
 ```bash
+source venv/bin/activate        # Linux/macOS
+# venv\Scripts\activate         # Windows
 cd lazy_net_inference_app
-./run_linux.sh
+python main.py
 ```
 
 Скрипт задаёт `QT_QPA_PLATFORMTHEME=generic`, чтобы диалоги выбора файлов
