@@ -43,6 +43,19 @@ def get_model_in_channels(model) -> int:
     return 3
 
 
+def get_norm_from_pipeline(augmentation):
+    """Достаёт (mean, std) из A.Normalize в пайплайне аугментации; (None, None) если нет.
+
+    Нужна для тайлового инференса: tiled_predict_probs нормализует тайлы
+    так же, как это делает val-пайплайн обучения.
+    """
+    from albumentations import Normalize
+    for t in getattr(augmentation, 'transforms', None) or []:
+        if isinstance(t, Normalize):
+            return list(t.mean), list(t.std)
+    return None, None
+
+
 class InferenceWorker(QThread):
     """Фоновый поток для выполнения инференса модели."""
 
@@ -69,6 +82,11 @@ class InferenceWorker(QThread):
         batch_size: int = 50,
         num_workers: int = 2,
         save_workers: int = 4,
+        use_tiling: bool = False,
+        tile_size: int = 512,
+        tile_stride: float | int | None = None,
+        tile_pad_value: int = 0,
+        tile_stitch_mode: str = "mean",
         parent=None
     ):
         super().__init__(parent)
@@ -88,8 +106,17 @@ class InferenceWorker(QThread):
         self.num_workers = num_workers
         self.save_workers = save_workers
 
+        # Тайлинг: обработка в нативном разрешении по перекрывающимся тайлам
+        self.use_tiling = use_tiling
+        self.tile_size = tile_size
+        self.tile_stride = tile_stride
+        self.tile_pad_value = tile_pad_value
+        self.tile_stitch_mode = tile_stitch_mode
+
         self._is_cancelled = False
         self.lazynet = None
+        self._tiled_mean = None
+        self._tiled_std = None
 
     def cancel(self):
         """Отменяет выполнение задачи."""
@@ -173,6 +200,9 @@ class InferenceWorker(QThread):
                     f"Применен автоматический выбор пайплайна."
                 )
 
+            # Нормализация для тайлового инференса: та же, что в val-пайплайне
+            self._tiled_mean, self._tiled_std = get_norm_from_pipeline(self.lazynet.val_augmentation)
+
             # Проверяем отмену перед началом инференса
             if self._is_cancelled:
                 self.cancelled_signal.emit()
@@ -208,6 +238,7 @@ class InferenceWorker(QThread):
         from torch.utils.data import DataLoader
         from concurrent.futures import ThreadPoolExecutor
         from fast_ml_tools.ml.datasets import InferenceDataset
+        from fast_ml_tools.ml.utils import resolve_stride, tiled_predict_probs
         from fast_ml_tools.visualization import create_overlay_cv2
 
         self.lazynet.model.eval()
@@ -250,8 +281,62 @@ class InferenceWorker(QThread):
         total_batches = len(inf_loader)
         self.log_message.emit(f"Начало обработки: {len(all_files)} изображений в {total_batches} батчах...")
 
+        if self.use_tiling:
+            stride_px = resolve_stride(self.tile_size, self.tile_stride)
+            overlap_pct = 100 - int(stride_px / self.tile_size * 100)
+            self.log_message.emit(
+                f"Тайлинг включён: tile_size={self.tile_size}, stride={stride_px}px "
+                f"(перекрытие {overlap_pct}%), pad={self.tile_pad_value}, "
+                f"объединение перекрытий: {self.tile_stitch_mode}"
+            )
+
         executor = ThreadPoolExecutor(max_workers=self.save_workers)
         futures = []
+
+        def _save_task(pmap, ow, oh, n, e, img_rgb):
+            # Ресайз маски (для тайлинга pmap уже в нативном разрешении —
+            # ресайз до (ow, oh) в этом случае является no-op)
+            resized = cv2.resize(pmap, (ow, oh), interpolation=cv2.INTER_LINEAR)
+            binary = (resized >= self.threshold).astype(np.uint8)
+
+            # 1. Сохранение отдельной маски
+            if self.save_masks and masks_dir:
+                cv2.imwrite(os.path.join(masks_dir, f"{n}_mask.png"), binary * 255)
+
+            # 2. Оверлей (маска, наложенная на изображение) — нужен
+            #    и для отдельной папки overlays, и для конката
+            overlay_img = None
+            if (self.save_overlay and overlays_dir) or (self.save_concat and concat_dir):
+                try:
+                    overlay_img = create_overlay_cv2(
+                        img_rgb, binary, color=self.overlay_color, alpha=self.overlay_strength
+                    )
+                    h, w = img_rgb.shape[:2]
+                    if overlay_img.shape[:2] != (h, w):
+                        overlay_img = cv2.resize(overlay_img, (w, h))
+                except Exception as ex:
+                    print(f"Ошибка создания оверлея {n}: {ex}")
+
+            # 3. Сохранение оверлея отдельным файлом
+            if self.save_overlay and overlays_dir and overlay_img is not None:
+                try:
+                    save_path = os.path.join(overlays_dir, f"{n}_overlay{e}")
+                    cv2.imwrite(save_path, cv2.cvtColor(overlay_img, cv2.COLOR_RGB2BGR))
+                except Exception as ex:
+                    print(f"Ошибка сохранения оверлея {n}: {ex}")
+
+            # 4. Сохранение тройного конката (Оригинал + Маска + Оверлей)
+            if self.save_concat and concat_dir and overlay_img is not None:
+                try:
+                    mask_viz = np.stack([binary * 255] * 3, axis=-1)
+                    h, w = img_rgb.shape[:2]
+                    if mask_viz.shape[:2] != (h, w):
+                        mask_viz = cv2.resize(mask_viz, (w, h))
+                    concat_result = np.hstack([img_rgb, mask_viz, overlay_img])
+                    save_path = os.path.join(concat_dir, f"{n}_viz{e}")
+                    cv2.imwrite(save_path, cv2.cvtColor(concat_result, cv2.COLOR_RGB2BGR))
+                except Exception as ex:
+                    print(f"Ошибка сохранения конката {n}: {ex}")
 
         with torch.no_grad():
             for batch_idx, batch in enumerate(inf_loader):
@@ -261,6 +346,47 @@ class InferenceWorker(QThread):
                     executor.shutdown(wait=False, cancel_futures=True)
                     self.cancelled_signal.emit()
                     return
+
+                # Ветка тайлинга: карта вероятностей в нативном разрешении
+                # (изображение не ресайзится, режется на перекрывающиеся тайлы)
+                if self.use_tiling:
+                    for item in batch:
+                        if self._is_cancelled:
+                            self.log_message.emit("Отмена операции...")
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            self.cancelled_signal.emit()
+                            return
+                        if not item['valid']:
+                            continue
+
+                        prob_map_np = tiled_predict_probs(
+                            self.lazynet.model,
+                            item['image_rgb'],
+                            tile_size=self.tile_size,
+                            stride=self.tile_stride,
+                            device=self.lazynet.device,
+                            batch_size=self.batch_size,
+                            mean=self._tiled_mean,
+                            std=self._tiled_std,
+                            pad_value=self.tile_pad_value,
+                            stitch_mode=self.tile_stitch_mode,
+                        )
+
+                        orig_w, orig_h = item['original_size']
+                        name, ext = os.path.splitext(item['filename'])
+                        future = executor.submit(
+                            _save_task, prob_map_np, orig_w, orig_h, name, ext, item['image_rgb']
+                        )
+                        futures.append(future)
+
+                    # Обновляем прогресс по батчам
+                    current_batch = batch_idx + 1
+                    progress = int((current_batch / total_batches) * 100)
+                    self.progress_updated.emit(progress)
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    continue
 
                 processed_tensors = []
                 batch_metadata = []
@@ -290,45 +416,6 @@ class InferenceWorker(QThread):
                     prob_map_np = probs_cpu[i]
                     orig_w, orig_h = item['original_size']
                     name, ext = os.path.splitext(item['filename'])
-
-                    def _save_task(pmap, ow, oh, n, e, img_rgb):
-                        # ... (код сохранения тот же, что и в предыдущем ответе) ...
-                        resized = cv2.resize(pmap, (ow, oh), interpolation=cv2.INTER_LINEAR)
-                        binary = (resized >= self.threshold).astype(np.uint8)
-
-                        if self.save_masks and masks_dir:
-                            cv2.imwrite(os.path.join(masks_dir, f"{n}_mask.png"), binary * 255)
-
-                        overlay_img = None
-                        if (self.save_overlay and overlays_dir) or (self.save_concat and concat_dir):
-                            try:
-                                overlay_img = create_overlay_cv2(
-                                    img_rgb, binary, color=self.overlay_color, alpha=self.overlay_strength
-                                )
-                                h, w = img_rgb.shape[:2]
-                                if overlay_img.shape[:2] != (h, w):
-                                    overlay_img = cv2.resize(overlay_img, (w, h))
-                            except Exception as ex:
-                                print(f"Ошибка создания оверлея {n}: {ex}")
-
-                        if self.save_overlay and overlays_dir and overlay_img is not None:
-                            try:
-                                save_path = os.path.join(overlays_dir, f"{n}_overlay{ext}")
-                                cv2.imwrite(save_path, cv2.cvtColor(overlay_img, cv2.COLOR_RGB2BGR))
-                            except Exception as ex:
-                                print(f"Ошибка сохранения оверлея {n}: {ex}")
-
-                        if self.save_concat and concat_dir and overlay_img is not None:
-                            try:
-                                mask_viz = np.stack([binary * 255] * 3, axis=-1)
-                                h, w = img_rgb.shape[:2]
-                                if mask_viz.shape[:2] != (h, w):
-                                    mask_viz = cv2.resize(mask_viz, (w, h))
-                                concat_result = np.hstack([img_rgb, mask_viz, overlay_img])
-                                save_path = os.path.join(concat_dir, f"{n}_viz{ext}")
-                                cv2.imwrite(save_path, cv2.cvtColor(concat_result, cv2.COLOR_RGB2BGR))
-                            except Exception as ex:
-                                print(f"Ошибка сохранения конката {n}: {ex}")
 
                     future = executor.submit(_save_task, prob_map_np, orig_w, orig_h, name, ext, item['image_rgb'])
                     futures.append(future)
