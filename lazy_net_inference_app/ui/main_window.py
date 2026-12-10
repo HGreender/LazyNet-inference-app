@@ -19,6 +19,8 @@ from core.config import (
     DEFAULT_THRESHOLD, DEFAULT_OVERLAY_COLOR, DEFAULT_OVERLAY_STRENGTH,
     DEFAULT_SAVE_MASKS, DEFAULT_SAVE_CONCAT, DEFAULT_SAVE_OVERLAY,
     DEFAULT_BATCH_SIZE, DEFAULT_NUM_WORKERS, DEFAULT_SAVE_WORKERS,
+    DEFAULT_USE_TILING, DEFAULT_TILE_SIZE, DEFAULT_TILE_STRIDE,
+    DEFAULT_TILE_PAD_VALUE, DEFAULT_TILE_STITCH_MODE,
     AVAILABLE_MODELS, DEFAULT_MODEL_NAME,
     AVAILABLE_AUGMENTATIONS, DEFAULT_AUGMENTATION,
     CONFIG_FILE
@@ -274,6 +276,65 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(params_group)
 
+        # === Группа: Тайлинг ===
+        tiling_group = QGroupBox("Тайлинг (нативное разрешение)")
+        tiling_form = QFormLayout(tiling_group)
+        tiling_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        tiling_form.setSpacing(10)
+
+        self.use_tiling_check = QCheckBox(
+            "Включить тайлинг — обработка без ресайза, по перекрывающимся тайлам"
+        )
+        self.use_tiling_check.setToolTip(
+            "Изображение не сжимается до 512×512, а режется на тайлы в нативном "
+            "масштабе. Полезно для крупных изображений и мелких объектов."
+        )
+        self.use_tiling_check.setChecked(DEFAULT_USE_TILING)
+        self.use_tiling_check.toggled.connect(self._on_tiling_toggled)
+        tiling_form.addRow(self.use_tiling_check)
+
+        self.tile_size_spin = QSpinBox()
+        self.tile_size_spin.setRange(64, 4096)
+        self.tile_size_spin.setSingleStep(64)
+        self.tile_size_spin.setValue(DEFAULT_TILE_SIZE)
+        self.tile_size_spin.setToolTip("Сторона тайла в пикселях")
+        self._limit_spin_width(self.tile_size_spin)
+        tiling_form.addRow("Размер тайла:", self.tile_size_spin)
+
+        self.tile_stride_spin = QDoubleSpinBox()
+        self.tile_stride_spin.setRange(0.1, 1.0)
+        self.tile_stride_spin.setSingleStep(0.05)
+        self.tile_stride_spin.setValue(DEFAULT_TILE_STRIDE)
+        self.tile_stride_spin.setToolTip(
+            "Шаг между тайлами как доля от размера тайла "
+            "(перекрытие = 1 − значение; 0.75 → перекрытие 25%)"
+        )
+        self._limit_spin_width(self.tile_stride_spin)
+        tiling_form.addRow("Шаг тайла (доля):", self.tile_stride_spin)
+
+        self.tile_pad_combo = QComboBox()
+        self.tile_pad_combo.addItem("0 — чёрный", 0)
+        self.tile_pad_combo.addItem("255 — белый", 255)
+        self.tile_pad_combo.setToolTip(
+            "Чем дополняются тайлы у краёв изображения "
+            "(255 — белый, например, для фона манги)"
+        )
+        tiling_form.addRow("Паддинг краёв:", self.tile_pad_combo)
+
+        self.tile_stitch_combo = QComboBox()
+        self.tile_stitch_combo.addItem("mean — усреднение", "mean")
+        self.tile_stitch_combo.addItem("max — максимум", "max")
+        self.tile_stitch_combo.setToolTip(
+            "Как объединяются вероятности в зонах перекрытия тайлов: "
+            "\"max\" убирает обрезки на швах тайлов за счёт возможных ложных срабатываний"
+        )
+        tiling_form.addRow("Объединение перекрытий:", self.tile_stitch_combo)
+
+        # Поля тайлинг-группы активны только при включённом тайлинге
+        self._on_tiling_toggled(self.use_tiling_check.isChecked())
+
+        layout.addWidget(tiling_group)
+
         # === Группа: Сохранение результатов ===
         save_group = QGroupBox("Сохранение результатов")
         save_layout = QVBoxLayout(save_group)
@@ -414,6 +475,25 @@ class MainWindow(QMainWindow):
                 config.get('save_workers', DEFAULT_SAVE_WORKERS)
             )
 
+            # Восстанавливаем параметры тайлинга
+            self.use_tiling_check.setChecked(
+                config.get('use_tiling', DEFAULT_USE_TILING)
+            )
+            self.tile_size_spin.setValue(
+                config.get('tile_size', DEFAULT_TILE_SIZE)
+            )
+            self.tile_stride_spin.setValue(
+                config.get('tile_stride', DEFAULT_TILE_STRIDE)
+            )
+            pad_value = config.get('tile_pad_value', DEFAULT_TILE_PAD_VALUE)
+            pad_idx = self.tile_pad_combo.findData(pad_value)
+            if pad_idx >= 0:
+                self.tile_pad_combo.setCurrentIndex(pad_idx)
+            stitch_mode = config.get('tile_stitch_mode', DEFAULT_TILE_STITCH_MODE)
+            stitch_idx = self.tile_stitch_combo.findData(stitch_mode)
+            if stitch_idx >= 0:
+                self.tile_stitch_combo.setCurrentIndex(stitch_idx)
+
             # Восстанавливаем чекбоксы
             overlay_color = config.get('overlay_color', DEFAULT_OVERLAY_COLOR)
             self._set_overlay_color(tuple(overlay_color))
@@ -442,6 +522,11 @@ class MainWindow(QMainWindow):
             'batch_size': self.batch_size_spin.value(),
             'num_workers': self.num_workers_spin.value(),
             'save_workers': self.save_workers_spin.value(),
+            'use_tiling': self.use_tiling_check.isChecked(),
+            'tile_size': self.tile_size_spin.value(),
+            'tile_stride': self.tile_stride_spin.value(),
+            'tile_pad_value': self.tile_pad_combo.currentData(),
+            'tile_stitch_mode': self.tile_stitch_combo.currentData(),
             'save_masks': self.save_masks_check.isChecked(),
             'save_concat': self.save_concat_check.isChecked(),
             'save_overlay': self.save_overlay_check.isChecked(),
@@ -517,6 +602,13 @@ class MainWindow(QMainWindow):
         self.overlay_color = rgb
         self._style_overlay_color_button()
         self.overlay_color_label.setText(f"RGB: {rgb}")
+
+    def _on_tiling_toggled(self, enabled: bool):
+        """Включает/выключает поля группы тайлинга."""
+        self.tile_size_spin.setEnabled(enabled)
+        self.tile_stride_spin.setEnabled(enabled)
+        self.tile_pad_combo.setEnabled(enabled)
+        self.tile_stitch_combo.setEnabled(enabled)
 
     # === Обновление приложения ===
 
@@ -642,7 +734,12 @@ class MainWindow(QMainWindow):
             save_overlay=self.save_overlay_check.isChecked(),
             batch_size=batch_size,
             num_workers=self.num_workers_spin.value(),
-            save_workers=self.save_workers_spin.value()
+            save_workers=self.save_workers_spin.value(),
+            use_tiling=self.use_tiling_check.isChecked(),
+            tile_size=self.tile_size_spin.value(),
+            tile_stride=self.tile_stride_spin.value(),
+            tile_pad_value=self.tile_pad_combo.currentData(),
+            tile_stitch_mode=self.tile_stitch_combo.currentData()
         )
 
         # Подключаем сигналы
